@@ -1,3 +1,4 @@
+import axios, { AxiosError, AxiosInstance, InternalAxiosRequestConfig } from 'axios'
 import { FORTEPIANO_KEYS } from '../storage/claves'
 import type {
   ApiErrorDto,
@@ -19,7 +20,7 @@ import type {
 } from '../types'
 
 /**
- * URL base del backend Spring Boot.
+ * URL base del API Gateway (Spring Cloud Gateway).
  * Por defecto apunta a http://localhost:8080/api/v1 (configurable mediante VITE_API_URL en .env).
  */
 export const API_BASE_URL: string =
@@ -74,100 +75,106 @@ export function mensajeDeError(error: unknown): string {
 }
 
 /**
- * Cliente HTTP centralizado. Adjunta el JWT cuando existe y limpia la sesión ante un 401.
+ * Instancia centralizada de Axios apuntando al API Gateway.
  */
-export async function apiFetch<T>(
-  endpoint: string,
-  options: RequestInit = {}
-): Promise<T> {
+export const httpClient: AxiosInstance = axios.create({
+  baseURL: API_BASE_URL,
+  headers: {
+    Accept: 'application/json'
+  }
+})
+
+/**
+ * Interceptor de solicitud: adjunta el JWT cuando existe y Content-Type JSON en peticiones con cuerpo.
+ */
+httpClient.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   const token = obtenerTokenJwt()
-  const headers: Record<string, string> = {
-    ...((options.headers as Record<string, string>) || {})
-  }
-
-  // Solo las peticiones con cuerpo necesitan JSON; en GET/DELETE esto evita un
-  // preflight CORS innecesario.
-  const tieneContentType = Object.keys(headers).some(
-    (clave) => clave.toLowerCase() === 'content-type'
-  )
-  if (options.body !== undefined && !tieneContentType) {
-    headers['Content-Type'] = 'application/json'
-  }
-
   if (token) {
-    headers['Authorization'] = `Bearer ${token}`
+    config.headers.set('Authorization', `Bearer ${token}`)
   }
-
-  const url = endpoint.startsWith('http')
-    ? endpoint
-    : `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`
-
-  let response: Response
-  try {
-    response = await fetch(url, { ...options, headers })
-  } catch {
-    throw new ApiError(
-      'No se pudo conectar con el backend. Revisa que esté ejecutándose en ' +
-      API_BASE_URL,
-      0
-    )
+  if (config.data !== undefined && !config.headers.has('Content-Type')) {
+    config.headers.set('Content-Type', 'application/json')
   }
+  return config
+})
 
-  if (!response.ok) {
-    // 401 = token inválido; 403 sin token = sesión huérfana del localStorage antiguo.
-    // En ambos casos la UI debe volver a pedir login en lugar de seguir "logueada".
-    if (response.status === 401 || (response.status === 403 && !token)) {
+/**
+ * Interceptor de respuesta: normaliza errores HTTP/red a ApiError y limpia la sesión ante un 401.
+ */
+httpClient.interceptors.response.use(
+  (response) => response,
+  (error: AxiosError<ApiErrorDto & { mensaje?: string }>) => {
+    if (!error.response) {
+      return Promise.reject(
+        new ApiError(
+          'No se pudo conectar con el API Gateway. Revisa que esté ejecutándose en ' + API_BASE_URL,
+          0
+        )
+      )
+    }
+
+    const { status, data } = error.response
+    const token = obtenerTokenJwt()
+
+    if (status === 401 || (status === 403 && !token)) {
       eliminarTokenJwt()
       eliminarSesion()
       window.dispatchEvent(new CustomEvent('fortepiano_sesion_expirada'))
     }
 
-    const errorData = (await response.json().catch(() => ({}))) as ApiErrorDto & {
+    const errorData = (typeof data === 'object' && data !== null ? data : {}) as ApiErrorDto & {
       mensaje?: string
     }
-    // Los paréntesis son importantes: sin ellos el operador || gana sobre ?:
-    // y cualquier mensaje del backend se reemplazaba por el texto de sesión.
     const mensaje =
       errorData.message ||
       errorData.mensaje ||
       errorData.error ||
-      (response.status === 401 || response.status === 403
+      (status === 401 || status === 403
         ? 'Tu sesión no tiene permisos para esta operación o ha expirado. Vuelve a iniciar sesión.'
-        : `Error HTTP ${response.status} al comunicarse con el servidor.`)
+        : `Error HTTP ${status} al comunicarse con el servidor.`)
 
-    throw new ApiError(mensaje, response.status, errorData.detalles)
+    return Promise.reject(new ApiError(mensaje, status, errorData.detalles))
   }
+)
 
-  if (response.status === 204) {
-    return undefined as unknown as T
-  }
-
-  return (await response.json()) as T
-}
-
-function conQuery(path: string, params?: Record<string, unknown>): string {
-  if (!params) return path
-  const query = new URLSearchParams()
+function limpiarParams(params?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!params) return undefined
+  const limpios: Record<string, unknown> = {}
   Object.entries(params).forEach(([clave, valor]) => {
     if (valor !== undefined && valor !== null && valor !== '') {
-      query.append(clave, String(valor))
+      limpios[clave] = valor
     }
   })
-  const sufijo = query.toString()
-  return sufijo ? `${path}?${sufijo}` : path
+  return Object.keys(limpios).length > 0 ? limpios : undefined
 }
 
-function cuerpo(method: string, body?: unknown): RequestInit {
-  return { method, body: body === undefined ? undefined : JSON.stringify(body) }
+/** Cliente genérico basado en Axios. */
+export const apiClient = {
+  get: async <T>(endpoint: string, params?: Record<string, unknown>): Promise<T> => {
+    const { data } = await httpClient.get<T>(endpoint, { params: limpiarParams(params) })
+    return data
+  },
+  post: async <T>(endpoint: string, body?: unknown): Promise<T> => {
+    const { data } = await httpClient.post<T>(endpoint, body)
+    return data
+  },
+  put: async <T>(endpoint: string, body?: unknown): Promise<T> => {
+    const { data } = await httpClient.put<T>(endpoint, body)
+    return data
+  },
+  delete: async <T>(endpoint: string): Promise<T> => {
+    const { data } = await httpClient.delete<T>(endpoint)
+    return data
+  }
 }
 
-/** Autenticación y perfil. */
+/** Autenticación y perfil (ms-usuarios). */
 export const authApi = {
   login: (correo: string, password: string) =>
-    apiFetch<AuthResponse>('/auth/login', cuerpo('POST', { correo, password })),
+    apiClient.post<AuthResponse>('/auth/login', { correo, password }),
   registro: (datos: RegistroRequest) =>
-    apiFetch<AuthResponse>('/auth/registro', cuerpo('POST', datos)),
-  me: () => apiFetch<Sesion>('/auth/me'),
+    apiClient.post<AuthResponse>('/auth/registro', datos),
+  me: () => apiClient.get<Sesion>('/auth/me'),
   actualizarPerfil: (datos: {
     nombre: string
     apellidos: string
@@ -175,82 +182,73 @@ export const authApi = {
     regionId: number
     comunaId: number
     direccion: string
-  }) => apiFetch<Sesion>('/auth/perfil', cuerpo('PUT', datos))
+  }) => apiClient.put<Sesion>('/auth/perfil', datos)
 }
 
-/** Catálogo de productos. */
+/** Catálogo de productos (ms-catalogo). */
 export const productosApi = {
   listar: (filtros?: { texto?: string; categoriaId?: number; enOferta?: boolean }) =>
-    apiFetch<Producto[]>(conQuery('/productos', filtros)),
+    apiClient.get<Producto[]>('/productos', filtros),
   obtener: (codigo: string) =>
-    apiFetch<Producto>(`/productos/${encodeURIComponent(codigo)}`),
-  crear: (producto: Producto) => apiFetch<Producto>('/productos', cuerpo('POST', producto)),
+    apiClient.get<Producto>(`/productos/${encodeURIComponent(codigo)}`),
+  crear: (producto: Producto) => apiClient.post<Producto>('/productos', producto),
   actualizar: (codigo: string, producto: Producto) =>
-    apiFetch<Producto>(`/productos/${encodeURIComponent(codigo)}`, cuerpo('PUT', producto)),
+    apiClient.put<Producto>(`/productos/${encodeURIComponent(codigo)}`, producto),
   eliminar: (codigo: string) =>
-    apiFetch<void>(`/productos/${encodeURIComponent(codigo)}`, cuerpo('DELETE'))
+    apiClient.delete<void>(`/productos/${encodeURIComponent(codigo)}`)
 }
 
-/** Categorías, regiones, comunas y roles. */
+/** Categorías (ms-catalogo), regiones, comunas y roles (ms-usuarios). */
 export const catalogosApi = {
-  categorias: () => apiFetch<Categoria[]>('/categorias'),
+  categorias: () => apiClient.get<Categoria[]>('/categorias'),
   crearCategoria: (nombre: string) =>
-    apiFetch<Categoria>('/categorias', cuerpo('POST', { nombre })),
-  eliminarCategoria: (id: number) => apiFetch<void>(`/categorias/${id}`, cuerpo('DELETE')),
-  regiones: () => apiFetch<Region[]>('/regiones'),
-  comunas: (regionId?: number) => apiFetch<Comuna[]>(conQuery('/comunas', { regionId })),
-  roles: () => apiFetch<Rol[]>('/roles')
+    apiClient.post<Categoria>('/categorias', { nombre }),
+  eliminarCategoria: (id: number) => apiClient.delete<void>(`/categorias/${id}`),
+  regiones: () => apiClient.get<Region[]>('/regiones'),
+  comunas: (regionId?: number) => apiClient.get<Comuna[]>('/comunas', { regionId }),
+  roles: () => apiClient.get<Rol[]>('/roles')
 }
 
-/** Noticias del blog. */
+/** Noticias del blog (ms-contenido). */
 export const noticiasApi = {
-  listar: () => apiFetch<Noticia[]>('/noticias'),
-  obtener: (slug: string) => apiFetch<Noticia>(`/noticias/${encodeURIComponent(slug)}`)
+  listar: () => apiClient.get<Noticia[]>('/noticias'),
+  obtener: (slug: string) => apiClient.get<Noticia>(`/noticias/${encodeURIComponent(slug)}`)
 }
 
-/** Mensajes de contacto. */
+/** Mensajes de contacto (ms-contenido). */
 export const contactosApi = {
   enviar: (mensaje: { nombre: string; correo: string; comentario: string }) =>
-    apiFetch<Mensaje | { mensaje: string }>('/contactos', cuerpo('POST', mensaje)),
-  listar: () => apiFetch<Mensaje[]>('/contactos')
+    apiClient.post<Mensaje | { mensaje: string }>('/contactos', mensaje),
+  listar: () => apiClient.get<Mensaje[]>('/contactos')
 }
 
-/** Boletas, checkout y pago. */
+/** Boletas, checkout y pago (ms-ventas). */
 export const boletasApi = {
   checkout: (datos: CheckoutRequest) =>
-    apiFetch<Boleta>('/boletas/checkout', cuerpo('POST', datos)),
-  listar: (clienteRun?: string) => apiFetch<Boleta[]>(conQuery('/boletas', { clienteRun })),
+    apiClient.post<Boleta>('/boletas/checkout', datos),
+  listar: (clienteRun?: string) => apiClient.get<Boleta[]>('/boletas', { clienteRun }),
   misBoletas: (clienteRun?: string, correo?: string) =>
-    apiFetch<Boleta[]>(conQuery('/boletas/mis-boletas', { clienteRun, correo })),
-  obtener: (id: string) => apiFetch<Boleta>(`/boletas/${encodeURIComponent(id)}`),
+    apiClient.get<Boleta[]>('/boletas/mis-boletas', { clienteRun, correo }),
+  obtener: (id: string) => apiClient.get<Boleta>(`/boletas/${encodeURIComponent(id)}`),
   reintentar: (id: string, datos: ReintentoPagoRequest) =>
-    apiFetch<Boleta>(`/boletas/${encodeURIComponent(id)}/reintentar-pago`, cuerpo('PUT', datos)),
+    apiClient.put<Boleta>(`/boletas/${encodeURIComponent(id)}/reintentar-pago`, datos),
   anular: (id: string) =>
-    apiFetch<Boleta>(`/boletas/${encodeURIComponent(id)}/anular`, cuerpo('PUT'))
+    apiClient.put<Boleta>(`/boletas/${encodeURIComponent(id)}/anular`)
 }
 
-/** Usuarios (solo administrador). */
+/** Usuarios (solo administrador - ms-usuarios). */
 export const usuariosApi = {
-  listar: () => apiFetch<Usuario[]>('/usuarios'),
-  crear: (usuario: Usuario) => apiFetch<Usuario>('/usuarios', cuerpo('POST', usuario)),
+  listar: () => apiClient.get<Usuario[]>('/usuarios'),
+  crear: (usuario: Usuario) => apiClient.post<Usuario>('/usuarios', usuario),
   actualizar: (run: string, usuario: Usuario) =>
-    apiFetch<Usuario>(`/usuarios/${encodeURIComponent(run)}`, cuerpo('PUT', usuario)),
+    apiClient.put<Usuario>(`/usuarios/${encodeURIComponent(run)}`, usuario),
   eliminar: (run: string) =>
-    apiFetch<void>(`/usuarios/${encodeURIComponent(run)}`, cuerpo('DELETE'))
+    apiClient.delete<void>(`/usuarios/${encodeURIComponent(run)}`)
 }
 
-/** Métricas del panel administrativo. */
+/** Métricas del panel administrativo (ms-ventas). */
 export const dashboardApi = {
-  resumen: () => apiFetch<DashboardResumenDto>('/dashboard/resumen')
-}
-
-/** Cliente genérico de compatibilidad. */
-export const apiClient = {
-  get: <T>(endpoint: string) => apiFetch<T>(endpoint, { method: 'GET' }),
-  post: <T>(endpoint: string, body: unknown) =>
-    apiFetch<T>(endpoint, cuerpo('POST', body)),
-  put: <T>(endpoint: string, body?: unknown) => apiFetch<T>(endpoint, cuerpo('PUT', body)),
-  delete: <T>(endpoint: string) => apiFetch<T>(endpoint, cuerpo('DELETE'))
+  resumen: () => apiClient.get<DashboardResumenDto>('/dashboard/resumen')
 }
 
 export default apiClient
